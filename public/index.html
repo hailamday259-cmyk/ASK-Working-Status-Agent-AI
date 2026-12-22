@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASK Group · Thử kết nối AI</title>
+<style>
+  body{font:15px/1.6 system-ui,sans-serif;max-width:720px;margin:0 auto;padding:20px;color:#18181b}
+  h1{color:#0047a1;font-size:20px}
+  input,select,textarea,button{font:inherit;padding:8px 10px;border:1px solid #d4d4d8;border-radius:8px}
+  textarea{width:100%;box-sizing:border-box}
+  button{background:#0047a1;color:#fff;border:0;cursor:pointer}
+  button:disabled{opacity:.4}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+  .msg{white-space:pre-wrap;padding:10px 14px;border-radius:12px;margin:8px 0;background:#f4f4f5}
+  .me{background:#0047a1;color:#fff}
+  #status{font-size:13px;color:#9a5600;min-height:22px}
+</style>
+</head>
+<body>
+<h1>Thử kết nối AI</h1>
+<div class="row">
+  <input id="pw" type="password" placeholder="Mật khẩu ứng dụng" autocomplete="current-password">
+  <span>Chat trực tiếp: OpenAI</span>
+</div>
+<div id="log"></div>
+<div id="status" aria-live="polite"></div>
+<textarea id="text" rows="3" placeholder="Nhập yêu cầu…"></textarea>
+<div class="row"><button id="send">Gửi</button><button id="stop" disabled>Dừng</button></div>
+<hr>
+<h1>Bài học do Claude rút ra (chờ bạn duyệt)</h1>
+<button id="load">Tải danh sách</button>
+<div id="info"></div>
+<div id="lessons"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const LABEL = { received: "Đã nhận", thinking: "Đang suy nghĩ", writing: "Đang viết", done: "Xong", error: "Lỗi" };
+const history = [];
+let ctrl;
+function bubble(text, cls) {
+  const d = document.createElement("div");
+  d.className = "msg " + (cls || ""); d.textContent = text; $("log").append(d); return d;
+}
+$("stop").onclick = () => ctrl?.abort();
+$("send").onclick = async () => {
+  const content = $("text").value.trim();
+  if (!content) return;
+  $("send").disabled = true; $("stop").disabled = false; $("text").value = "";
+  bubble(content, "me");
+  const out = bubble("");
+  const start = Date.now();
+  let state = "received", note = "", answer = "";
+  const paint = () => $("status").textContent = `${LABEL[state] || state} · ${Math.round((Date.now() - start) / 1000)}s ${note}`;
+  const timer = setInterval(paint, 500);
+  ctrl = new AbortController();
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST", signal: ctrl.signal,
+      headers: { "content-type": "application/json", "x-app-password": $("pw").value },
+      body: JSON.stringify({ messages: [...history, { role: "user", content }] }),
+    });
+    if (!res.ok) throw new Error((await res.json()).error);
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n"); buffer = parts.pop();
+      for (const part of parts) {
+        const event = part.match(/^event: (.*)$/m)?.[1];
+        if (!event) continue;
+        const data = JSON.parse(part.match(/^data: (.*)$/m)[1]);
+        if (event === "delta") { answer += data.text; out.textContent = answer; }
+        else { state = data.state; note = data.message || (data.truncated ? "(bị cắt vì quá dài)" : ""); paint(); }
+      }
+    }
+    if (state !== "done" && state !== "error") { state = "error"; note = "Mất kết nối"; }
+  } catch (e) {
+    state = "error"; note = e.name === "AbortError" ? "Đã dừng" : e.message;
+  }
+  clearInterval(timer); paint();
+  if (state === "done" && answer) history.push({ role: "user", content }, { role: "assistant", content: answer });
+  else $("text").value = content;
+  $("send").disabled = false; $("stop").disabled = true;
+};
+async function lessons(body) {
+  const res = await fetch("/api/lessons", {
+    method: body ? "POST" : "GET",
+    headers: { "content-type": "application/json", "x-app-password": $("pw").value },
+    body: body && JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) { $("info").textContent = data.error; return; }
+  if (body) return lessons();
+  const r = data.lastReview;
+  $("info").textContent = `${data.waiting} việc chờ rà. ` + (r ? `Lần rà gần nhất ${new Date(r.at).toLocaleString("vi-VN")}: ${r.ok ? r.count + " việc" : "lỗi: " + r.error}` : "Chưa rà lần nào.");
+  $("lessons").replaceChildren(...data.lessons.map((l) => {
+    const d = document.createElement("div");
+    d.className = "msg"; d.textContent = `${l.status === "approved" ? "✓ Đang áp dụng" : "Chờ duyệt"}: ${l.text} `;
+    const actions = l.status === "approved" ? [["Gỡ", "rejected"]] : [["Duyệt", "approved"], ["Bỏ", "rejected"]];
+    for (const [label, status] of actions) {
+      const b = document.createElement("button");
+      b.textContent = label; b.onclick = () => lessons({ id: l.id, status }); d.append(b, " ");
+    }
+    return d;
+  }));
+}
+$("load").onclick = () => lessons();
+</script>
+</body>
+</html>
